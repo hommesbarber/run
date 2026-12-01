@@ -248,7 +248,10 @@ input[type=text]{width:100%;font-family:var(--body);font-weight:700;font-size:16
       <ol class="board" id="board"></ol>
       <details class="howto" id="howto"><summary>КАК ПОЛУЧИТЬ ПРИЗ</summary>
         <ol>
-          <li>Каждые 20 дней подводим итоги. Топ-5 сезона получают скидку на стрижку: 1 место — −100%, 2–3 — −50%, 4–5 — −20%.</li>
+          <li>Каждые 20 дней подводим итоги. Пять лучших участников призового зачёта получают скидку на одну стрижку: 1 место — −100%, 2–3 — −50%, 4–5 — −20%.</li>
+          <li><b>Не более двух призов на человека за всё время HOMMES Run Barber, начиная с первого сезона.</b> В лимит входят все фактически полученные бесплатные стрижки и скидки 50% или 20%, включая награды предыдущих сезонов.</li>
+          <li>После второго приза можно продолжать играть и участвовать в общем рейтинге. При распределении следующих наград участник пропускается, а приз переходит следующему игроку, имеющему право на получение.</li>
+          <li>Лимит действует независимо от количества аккаунтов, устройств и браузеров. Администратор сверяет получателя по номеру телефона при выдаче. Уже объявленные до введения правила награды сохраняются и после получения учитываются в общем лимите.</li>
           <li>После итогов в меню появится кнопка «Твой приз сезона». Открывай игру на том же телефоне и в том же браузере, где играл.</li>
           <li>Приходи в HOMMES в течение 15 дней после итогов и покажи экран с призом администратору. Играешь на компьютере — запиши код приза с карточки и назови его на стойке.</li>
           <li>Администратор отметит приз как полученный. Скидка — на одну стрижку.</li>
@@ -1899,6 +1902,20 @@ function renderBoard(rows,extra){
     const sm=document.createElement("small");sm.textContent=v.sub;n.appendChild(sm);
     const sc=document.createElement("span");sc.className="pts";sc.textContent=v.score;
     li.append(p,n,sc);list.appendChild(li)});
+  const rendered=list.firstChild;
+  prizeHistory().then(history=>{
+    if(list.firstChild!==rendered)return;
+    const entries=[...list.children].filter(li=>!li.classList.contains("gap"));
+    const visible=show.filter(Boolean);
+    entries.forEach((li,index)=>{
+      const uid=visible[index][0].id;
+      if((history.get(uid)?.size||0)>=PRIZE_LIMIT){
+        const label=document.createElement("small");
+        label.textContent="Лимит призов достигнут · получено 2 из 2";
+        li.querySelector(".nm").appendChild(label);
+      }
+    });
+  }).catch(()=>{});
 }
 function openLeaders(tab){
   show("leaders");
@@ -1936,6 +1953,44 @@ const PRIZES=["СТРИЖКА БЕСПЛАТНО","−50% НА СТРИЖКУ","
 const PIN_HASH="53a38e1720a163fdc0b540f484bb43aabd830f9952f64ef6a2bbf6cfc3812f6f";
 let pinFails=0,pinLockUntil=0,prizeClock=null;
 const TOP_N=20,lbCache={};
+const PRIZE_LIMIT=2;
+async function prizeHistory(){
+  const [claims, scores]=await Promise.all([
+    db.collection("claims").get(),
+    db.collection("scores").where("claimSeason",">",0).get()
+  ]);
+  const history=new Map();
+  function add(uid,season){
+    if(!uid||!Number.isInteger(season)||season<1)return;
+    if(!history.has(uid))history.set(uid,new Set());
+    history.get(uid).add(season);
+  }
+  claims.docs.forEach(doc=>{const d=doc.data();add(d.uid,Number(d.season))});
+  scores.docs.forEach(doc=>{const d=doc.data();add(doc.id,Number(d.claimSeason))});
+  return history;
+}
+function priorPrizeCount(history,uid,season){
+  return [...(history.get(uid)||[])].filter(value=>value<season).length;
+}
+async function prizeRows(season,rows){
+  const history=await prizeHistory();
+  const eligible=(rows||await pastRows(season)).filter(row=>season<=2||priorPrizeCount(history,row.id,season)<PRIZE_LIMIT);
+  return eligible.slice(0,5);
+}
+async function recordPrize(season,uid,name,place,via){
+  const history=await prizeHistory();
+  const existing=await claimInfo(season,uid);
+  if(existing.claimed)return existing.at;
+  if(season>2&&priorPrizeCount(history,uid,season)>=PRIZE_LIMIT)throw new Error("PRIZE_LIMIT");
+  const ref=claimRef(season,uid);
+  const at=wallNow();
+  await db.runTransaction(async tx=>{
+    const previous=await tx.get(ref);
+    if(previous.exists)return;
+    tx.set(ref,{season,uid,place,name:String(name||"").slice(0,16),at,via});
+  });
+  return at;
+}
 const rankTime = (season, end, fallback) => season >= 3 && end?.toMillis ? end.toMillis() : Number(fallback) || 0;
 function curRow(id,v){return{id,name:v.name,score:Number(v.score)||0,m:Number(v.meters)||0,at:rankTime(v.season,v.endAt,v.at),sub:(Number(v.meters)||0)+" м · "+(Number(v.coins)||0)+" монет · "+(Number(v.cash)||0)+" пачек"}}
 async function topRows(S){
@@ -1957,9 +2012,9 @@ async function countAbove(S,sc){
   try{const q=await db.collection("scores").where("season","==",S).where("score",">",Math.floor(sc)).orderBy("score","desc").limit(100).get();return q.size>=100?null:q.size}catch(e){return null}
 }
 async function pastRows(P){
-  const ck="hommes_past_after_reset_"+P;try{const c=JSON.parse(localStorage.getItem(ck)||"null");if(c&&wallNow()-c.t<600000&&Array.isArray(c.rows))return c.rows}catch(e){}
+  const ck="hommes_past_prize_limit_"+P;try{const c=JSON.parse(localStorage.getItem(ck)||"null");if(c&&wallNow()-c.t<600000&&Array.isArray(c.rows))return c.rows}catch(e){}
   const col=db.collection("scores");
-  const [a,b]=await Promise.all([col.where("season","==",P).orderBy("score","desc").limit(15).get(),col.where("prevSeason","==",P).orderBy("prevScore","desc").limit(15).get()]);
+  const [a,b]=await Promise.all([col.where("season","==",P).orderBy("score","desc").get(),col.where("prevSeason","==",P).orderBy("prevScore","desc").get()]);
   const m=new Map();
   a.docs.forEach(d=>{const v=d.data()||{};m.set(d.id,{id:d.id,name:v.name,score:Number(v.score)||0,m:Number(v.meters)||0,at:rankTime(v.season,v.endAt,v.at),sub:(Number(v.meters)||0)+" м"})});
   b.docs.forEach(d=>{const v=d.data()||{};if(!m.has(d.id))m.set(d.id,{id:d.id,name:v.prevName,score:Number(v.prevScore)||0,m:Number(v.prevMeters)||0,at:rankTime(v.prevSeason,v.prevEndAt,v.prevAt),sub:(Number(v.prevMeters)||0)+" м"})});
@@ -1977,12 +2032,13 @@ async function claimInfo(P,uid){try{const c=await claimRef(P,uid).get();if(c.exi
 async function myPrize(rows){
   if(!db||!myId)return null;
   const P=seasonNow()-1;if(P<2)return null;
-  if(!rows)rows=await pastRows(P);
+  rows=await prizeRows(P,rows);
   const idx=rows.findIndex(r=>r.id===myId);if(idx<0||idx>4)return null;
   let data={};try{const sn=await db.collection("scores").doc(myId).get();if(sn.exists)data=sn.data()||{}}catch(e){}
   const until=seasonEnds(P)+CLAIM_DAYS*864e5;
   const ci=await claimInfo(P,myId),own=Number(data.claimSeason)===P;
-  return{P,place:idx+1,text:PRIZES[idx],until,name:rows[idx].name,code:prizeCode(myId,P),claimed:own||ci.claimed,claimAt:own?(Number(data.claimAt)||ci.at):ci.at,expired:wallNow()>=until};
+  const history=await prizeHistory();
+  return{count:history.get(myId)?.size||0,P,place:idx+1,text:PRIZES[idx],until,name:rows[idx].name,code:prizeCode(myId,P),claimed:own||ci.claimed,claimAt:own?(Number(data.claimAt)||ci.at):ci.at,expired:wallNow()>=until};
 }
 function runCheck(d,P){
   const same=Number(d.season)===P,g=k=>same?d[k]:d["prev"+k[0].toUpperCase()+k.slice(1)];
@@ -2002,7 +2058,8 @@ function renderPrize(p){
   const box=$("prizeBox");clearInterval(prizeClock);box.innerHTML="";box.className="prize";
   if(!p||lbTab!=="prev"){box.hidden=true;return}
   box.hidden=false;
-  box.append(el("div","pk","ТВОЙ ПРИЗ · "+p.place+" МЕСТО В СЕЗОНЕ "+p.P),el("div","pv",p.text));
+  box.append(el("div","pk","ТВОЙ ПРИЗ · "+p.place+" МЕСТО В СЕЗОНЕ "+(p.P-1)),el("div","pv",p.text));
+  box.append(el("p","pd","Получено призов в этом аккаунте · "+Math.min(PRIZE_LIMIT,p.count||0)+" из 2"));
   if(p.claimed){box.classList.add("done");box.append(el("p","pd","Приз получен "+fmtDate(p.claimAt)+" в "+fmtTime(p.claimAt).slice(0,5)+". Спасибо, что играешь в HOMMES!"));return}
   if(p.expired){box.classList.add("done");box.append(el("p","pd","Срок получения истёк "+fmtDate(p.until-1)+"."));return}
   box.append(el("p","pd","Покажи этот экран администратору HOMMES. Приз действует до "+fmtDate(p.until-1)+" включительно, только вместе со стрижкой."));
@@ -2024,9 +2081,8 @@ function renderPrize(p){
       try{
         if(await sha("hommes:"+v)!==PIN_HASH){pinFails++;if(pinFails>=5){pinFails=0;pinLockUntil=wallNow()+60000}err.textContent="Неверный ПИН.";inp.value="";ok.disabled=false;return}
         const ref=db.collection("scores").doc(myId);const sn=await ref.get();const d=sn.exists?sn.data()||{}:{};
-        if(!submit.confirmed){const rc=runCheck(d,p.P);row.remove();err.className=rc.bad?"perr":"";err.textContent=rc.text;const cf=el("button","btn","ПОДТВЕРДИТЬ ВЫДАЧУ");cf.type="button";cf.style.marginTop="10px";cf.style.width="100%";box.append(cf);submit.confirmed=true;cf.onclick=()=>{cf.disabled=true;submit()};return}
-        await ref.set(Object.assign({},d,{claimSeason:p.P,claimAt:wallNow()}));
-        try{await claimRef(p.P,myId).set({season:p.P,uid:myId,place:p.place,name:String(p.name||"").slice(0,16),at:wallNow(),via:"phone"})}catch(e){}
+        if(!submit.confirmed){const rc=runCheck(d,p.P);rc.text+=" Перед выдачей сверь по телефону, сколько призов человек получил с первого сезона, включая другие аккаунты. Лимит — два.";row.remove();err.className=rc.bad?"perr":"";err.textContent=rc.text;const cf=el("button","btn","ПОДТВЕРДИТЬ ВЫДАЧУ");cf.type="button";cf.style.marginTop="10px";cf.style.width="100%";box.append(cf);submit.confirmed=true;cf.onclick=()=>{cf.disabled=true;submit()};return}
+        await recordPrize(p.P,myId,p.name,p.place,"phone");
         sfx.power();renderPrize(Object.assign({},p,{claimed:true,claimAt:wallNow()}));refreshPrizeBtn();
       }catch(e){err.textContent="Не удалось сохранить. Проверь интернет и попробуй ещё раз.";ok.disabled=false}
     };
@@ -2057,19 +2113,21 @@ function renderAdmin(){
     const want=norm(inp.value);out.innerHTML="";if(want.length!==6){out.append(el("p","err","Код — 6 символов, например H7K-2QD."));return}
     ok.disabled=true;
     try{
-      const rows=(await pastRows(P)).slice(0,5);const i=rows.findIndex(r=>norm(prizeCode(r.id,P))===want);
+      const rows=await prizeRows(P);const i=rows.findIndex(r=>norm(prizeCode(r.id,P))===want);
       if(i<0){out.append(el("p","err","Такого кода нет среди победителей сезона "+(P-1)+". Проверь, правильно ли записан код."));ok.disabled=false;return}
       const r=rows[i],until=seasonEnds(P)+CLAIM_DAYS*864e5;
       let claimed=(await claimInfo(P,r.id));
       if(!claimed.claimed){try{const sn=await db.collection("scores").doc(r.id).get();const d=sn.exists?sn.data()||{}:{};if(Number(d.claimSeason)===P)claimed={claimed:true,at:Number(d.claimAt)||0}}catch(e){}}
-      const res=el("div","res");res.append(el("p",null,String(r.name||"БАРБЕР")+" · "+(i+1)+" МЕСТО · СЕЗОН "+P),el("div","t",PRIZES[i]));
+      const res=el("div","res");res.append(el("p",null,String(r.name||"БАРБЕР")+" · "+(i+1)+" МЕСТО · СЕЗОН "+(P-1)),el("div","t",PRIZES[i]));
       try{const sn2=await db.collection("scores").doc(r.id).get();if(sn2.exists){const rc=runCheck(sn2.data()||{},P);res.append(el("p",rc.bad?"err":null,rc.text))}}catch(e){}
       if(claimed.claimed){res.append(el("p",null,"Приз уже выдан "+fmtDate(claimed.at)+" в "+fmtTime(claimed.at).slice(0,5)+"."));out.append(res);ok.disabled=false;return}
       if(wallNow()>=until){res.append(el("p",null,"Срок получения истёк "+fmtDate(until-1)+"."));out.append(res);ok.disabled=false;return}
+      const history=await prizeHistory();
+      res.append(el("p",null,"Получено в этом аккаунте: "+(history.get(r.id)?.size||0)+" из 2. Перед выдачей сверь получателя по телефону, включая его другие аккаунты."));
       res.classList.add("ok");res.append(el("p",null,"Действует до "+fmtDate(until-1)+" включительно. Скидка — на одну стрижку."));
       const give=el("button","btn","ВЫДАТЬ ПРИЗ");give.type="button";give.style.marginTop="10px";give.style.width="100%";res.append(give);out.append(res);
-      give.onclick=async()=>{give.disabled=true;try{await claimRef(P,r.id).set({season:P,uid:r.id,place:i+1,name:String(r.name||"").slice(0,16),at:wallNow(),via:"code"});
-        give.remove();res.append(el("p",null,"Готово: приз отмечен как выданный."));sfx.power()}catch(e){give.disabled=false;res.append(el("p","err","Не удалось сохранить. Возможно, приз уже выдан или нет связи."))}};
+      give.onclick=async()=>{give.disabled=true;try{await recordPrize(P,r.id,r.name,i+1,"code");
+        give.remove();res.append(el("p",null,"Готово: приз отмечен как выданный."));sfx.power()}catch(e){give.disabled=false;res.append(el("p","err","Не удалось сохранить. Проверь связь и лимит: не более двух призов с первого сезона."))}};
     }catch(e){out.append(el("p","err","Не удалось загрузить итоги. Проверь интернет."))}
     ok.disabled=false;
   };
